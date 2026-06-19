@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "Real Browser Automation",
+  "short_name": "Real Browser",
+  "version": "0.2.0",
+  "description": "Browser automation MCP server for real Chrome-family browsers",
+  "homepage_url": "https://github.com/ton-to-ton/real-browser-mcp",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2IaSu1choImakvvNXBX5oW10rWsz41iaXNhPWPtr3Xr4xaBasKFTPZtFAqm62Ri8i203U7z+cxtTdA3bKD9R/Fulx+Wgvv9uRfdhRYpk/uspQQWQVBUv1mQHGVOmR5nHybilOkRhvfHAqyEBVNryw5YOfbziWD3Jdj4pyAiJzf9zIvzRQo4DgcveFi+slMx0Hm12smhxdnDdBijaI0rv6uYnSBQUzlMNq0Jy11X0grVacIY0OVSfH8lhbIPlojlyhdVJzCk7AmeF0euK6rV/RhwKDp7w6AvQhBkNoRmfbMkHoy3KSXtmDVRjmcFUdQHeTrCn7j26OK4g214IpLA62wIDAQAB",
+  "permissions": [
+    "tabs",
+    "activeTab",
+    "scripting",
+    "cookies",
+    "storage",
+    "alarms",
+    "nativeMessaging",
+    "downloads",
+    "debugger"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "incognito": "split",
+  "action": {
+    "default_title": "Real Browser",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

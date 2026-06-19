@@ -1,0 +1,32 @@
+services:
+  chromium-cdp:
+    image: mcr.microsoft.com/playwright:v1.58.2-noble
+    restart: unless-stopped
+    user: "0:0"
+    init: true
+    shm_size: 1gb
+    working_dir: /workspace
+    environment:
+      CDP_PORT: "${CDP_PORT:-9222}"
+      CDP_WINDOW_WIDTH: "${CDP_WINDOW_WIDTH:-2560}"
+      CDP_WINDOW_HEIGHT: "${CDP_WINDOW_HEIGHT:-2000}"
+      CDP_DEVICE_SCALE_FACTOR: "${CDP_DEVICE_SCALE_FACTOR-}"
+    command: ["/bin/bash", "/workspace/docker/chromium-cdp/launch-chromium.sh"]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "python3 -c \"import json, os, urllib.request; port=os.environ.get('CDP_PORT', '9222'); json.load(urllib.request.urlopen(f'http://127.0.0.1:{port}/json/version', timeout=2))\"",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 3s
+    ports:
+      - "127.0.0.1:${CDP_PUBLISH_PORT:-39222}:${CDP_PORT:-9222}"
+    volumes:
+      - ../..:/workspace
+      - chromium-cdp-data:/data/chromium
+
+volumes:
+  chromium-cdp-data:

@@ -1,0 +1,51 @@
+{
+  "outputDir": "artifacts/hyperliquid-snapshots/spy",
+  "target": {
+    "urlIncludes": "app.hyperliquid.xyz/trade",
+    "titleIncludes": "USA500 (cash)",
+    "openUrl": "https://app.hyperliquid.xyz/trade/cash:USA500"
+  },
+  "capture": {
+    "count": 1,
+    "intervalMs": 0,
+    "fullPage": false,
+    "timeframe": "1h",
+    "viewport": {
+      "width": 2560,
+      "height": 2000
+    },
+    "chartHeight": 960,
+    "screenshotTarget": "tradingview-chart",
+    "clipPadding": 8,
+    "prepareMode": "hyperliquid",
+    "settleMs": 1200,
+    "hideTextIncludes": [
+      "Announcements",
+      "Max leverage updated",
+      "New listing:",
+      "Added spot"
+    ],
+    "includeSnapshot": true,
+    "includePageText": true,
+    "includeStatus": true
+  },
+  "metadata": {
+    "source": "hyperliquid-ui",
+    "label": "manual-review",
+    "symbol": "SPY/USDC",
+    "signalContext": "setup-review",
+    "notes": "SPY request mapped to USA500 (cash) for cash-index chart review and chart-first vision analysis."
+  },
+  "runtimeEvent": {
+    "source": "manual",
+    "type": "setup_review"
+  },
+  "selectors": [
+    { "name": "marketSummary", "selector": "#coinInfo", "mode": "text" },
+    { "name": "orderBook", "selector": "#marketData", "mode": "text" },
+    { "name": "accountTable", "selector": "#accountTable", "mode": "text" },
+    { "name": "accountInfo", "selector": "#accountInfo", "mode": "text" },
+    { "name": "selectedOrderTab", "selector": "[data-testid=\"tab-selected-market\"]", "mode": "exists" },
+    { "name": "sizeInput", "selector": "[data-testid=\"sz-input\"] input", "mode": "html" }
+  ]
+}

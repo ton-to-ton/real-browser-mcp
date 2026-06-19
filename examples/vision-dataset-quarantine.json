@@ -1,0 +1,8 @@
+{
+  "entries": [
+    {
+      "captureId": "20260318-060537Z-001",
+      "reason": "Stale breakout_candidate runtime sidecar attached to a risk-block capture before synchronous bridge write was fixed."
+    }
+  ]
+}

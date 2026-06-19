@@ -1,0 +1,83 @@
+{
+  "outputDir": "artifacts/social-snapshots/threads",
+  "target": {
+    "urlIncludes": "threads.net",
+    "titleIncludes": "Threads"
+  },
+  "capture": {
+    "count": 1,
+    "intervalMs": 0,
+    "fullPage": false,
+    "includeSnapshot": true,
+    "includePageText": true,
+    "includeStatus": true
+  },
+  "metadata": {
+    "source": "threads-browser-ui",
+    "label": "post-review",
+    "symbol": null,
+    "signalContext": "social-monitoring",
+    "notes": "Read-only Threads capture tuned for feed, profile, thread detail, reply composer, and modal/dialog review."
+  },
+  "runtimeEvent": {
+    "source": "manual",
+    "type": "social_review"
+  },
+  "selectors": [
+    {
+      "name": "pageHeader",
+      "selector": "header",
+      "mode": "text"
+    },
+    {
+      "name": "mainRegion",
+      "selector": "main",
+      "mode": "text"
+    },
+    {
+      "name": "threadArticles",
+      "selector": "article",
+      "mode": "text"
+    },
+    {
+      "name": "primaryNav",
+      "selector": "nav",
+      "mode": "text"
+    },
+    {
+      "name": "threadLinks",
+      "selector": "a[href*=\"/post/\"]",
+      "mode": "exists"
+    },
+    {
+      "name": "replyComposer",
+      "selector": "textarea",
+      "mode": "exists"
+    },
+    {
+      "name": "editableComposer",
+      "selector": "[contenteditable=\"true\"]",
+      "mode": "exists"
+    },
+    {
+      "name": "mediaImages",
+      "selector": "img",
+      "mode": "exists"
+    },
+    {
+      "name": "mediaVideos",
+      "selector": "video",
+      "mode": "exists"
+    },
+    {
+      "name": "actionButtons",
+      "selector": "button",
+      "mode": "exists"
+    },
+    {
+      "name": "dialogPresent",
+      "selector": "[role=\"dialog\"]",
+      "mode": "exists"
+    }
+  ]
+}

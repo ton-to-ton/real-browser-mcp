@@ -1,0 +1,53 @@
+# Chrome Web Store Listing Copy (Draft)
+
+Use this as starter content when creating the listing.
+
+## Name
+
+Real Browser Automation
+
+## Short description
+
+Automate real Chrome tabs over MCP with local native messaging and per-tab session ownership.
+
+## Detailed description
+
+Real Browser Automation connects your MCP client to your real browser tabs so you can automate workflows on sites you authorize.
+
+What it does:
+
+- Open, close, and navigate tabs
+- Click, type, select, query, and scroll on pages
+- Capture snapshots and screenshots
+- Manage downloads and file-input uploads
+- Optional diagnostics for console logs and page errors
+
+Architecture:
+
+- Chrome extension + local native messaging host
+- Local broker enforces per-tab ownership for safer multi-session automation
+
+Important:
+
+- This extension is a companion to a local MCP browser server
+- It requires local setup of the native messaging host
+- It operates on websites only after permissions are granted
+
+## Support URL
+
+https://github.com/ton-to-ton/real-browser-mcp/issues
+
+## Homepage URL
+
+https://github.com/ton-to-ton/real-browser-mcp
+
+## Privacy policy URL
+
+Host and link to the published version of `PRIVACY.md`.
+
+## Permission justification (for reviewer notes)
+
+- `scripting` and site access: execute user-requested browser actions on user-authorized websites.
+- `nativeMessaging` (optional): bridge Chrome extension requests to a local companion process.
+- `downloads` (optional): support automation workflows that trigger file downloads.
+- `debugger` (optional): support explicit diagnostics features (console and page errors).

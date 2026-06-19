@@ -1,0 +1,20 @@
+real-browser-mcp
+================
+
+This product is released under the MIT License (see LICENSE).
+
+Prior art / attribution
+-----------------------
+The browser-bridge architecture (MCP Server <-> Local Broker <-> Native Host
+<-> Chrome Extension) is based on prior work by Benjamin Shafii
+(https://github.com/different-ai/opencode-browser).
+
+Third-party components
+----------------------
+This distribution bundles the following third-party component under its own
+license, which is retained unmodified in its directory:
+
+  vendor/agent-browser/
+    Copyright 2025 Vercel Inc.
+    Licensed under the Apache License, Version 2.0.
+    See vendor/agent-browser/LICENSE for the full license text.

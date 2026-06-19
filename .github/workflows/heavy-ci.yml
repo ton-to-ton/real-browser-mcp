@@ -1,0 +1,67 @@
+name: Heavy CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 18 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node-heavy:
+    name: Node build and Docker E2E
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    env:
+      CI: "true"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check extension JavaScript
+        run: npm run check:extension
+
+      - name: Build
+        run: npm run build
+
+      - name: Detect Docker
+        id: docker
+        shell: bash
+        run: |
+          if command -v docker >/dev/null 2>&1 && docker version >/dev/null 2>&1; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Docker is not available on this runner; skipping Docker E2E."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check Docker
+        if: steps.docker.outputs.available == 'true'
+        run: docker version
+
+      - name: Docker chart E2E
+        if: steps.docker.outputs.available == 'true'
+        run: npm run test:e2e:docker-chart
+
+      - name: Docker analysis E2E
+        if: steps.docker.outputs.available == 'true'
+        run: npm run test:e2e:docker-analysis

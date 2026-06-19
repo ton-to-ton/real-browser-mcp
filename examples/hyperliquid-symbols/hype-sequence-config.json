@@ -1,0 +1,79 @@
+{
+  "outputDir": "artifacts/hyperliquid-snapshots/hype",
+  "target": {
+    "urlIncludes": "app.hyperliquid.xyz/trade",
+    "titleIncludes": "HYPE/USDC"
+  },
+  "capture": {
+    "count": 60,
+    "intervalMs": 1000,
+    "fullPage": false,
+    "timeframe": "1h",
+    "viewport": {
+      "width": 2560,
+      "height": 2000
+    },
+    "chartHeight": 960,
+    "screenshotTarget": "tradingview-chart",
+    "clipPadding": 8,
+    "prepareMode": "hyperliquid",
+    "settleMs": 1200,
+    "hideTextIncludes": [
+      "Announcements",
+      "Max leverage updated",
+      "New listing:",
+      "Added spot"
+    ],
+    "includeSnapshot": true,
+    "includePageText": true,
+    "includeStatus": true
+  },
+  "metadata": {
+    "source": "hyperliquid-ui",
+    "label": "sequence-capture",
+    "symbol": "HYPE/USDC",
+    "signalContext": "sequence-monitor",
+    "notes": "Preset repeated capture for HYPE/USDC chart-state monitoring."
+  },
+  "runtimeEvent": {
+    "allowMissing": true,
+    "static": {
+      "source": "strategy-runtime",
+      "symbol": "HYPE/USDC",
+      "signalContext": "sequence-monitor"
+    },
+    "command": [
+      "node",
+      "scripts/runtime-event-bridge.mjs",
+      "latest",
+      "--channel",
+      "hyperliquid-hype-usdc"
+    ]
+  },
+  "runtime": {
+    "overallTimeoutMs": 240000,
+    "hardTimeoutMs": 240000
+  },
+  "selectors": [
+    {
+      "name": "marketSummary",
+      "selector": "#coinInfo",
+      "mode": "text"
+    },
+    {
+      "name": "orderBook",
+      "selector": "#marketData",
+      "mode": "text"
+    },
+    {
+      "name": "accountTable",
+      "selector": "#accountTable",
+      "mode": "text"
+    },
+    {
+      "name": "tradeHistoryTab",
+      "locator": "text=Trade History",
+      "mode": "exists"
+    }
+  ]
+}

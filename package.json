@@ -1,0 +1,82 @@
+{
+  "name": "real-browser-mcp",
+  "version": "0.2.0",
+  "description": "Browser automation MCP server for real Chrome-family browsers (native messaging + per-tab ownership).",
+  "type": "module",
+  "bin": {
+    "real-browser-mcp": "bin/cli.js",
+    "real-browser-mcp-server": "bin/mcp-server.js"
+  },
+  "main": "./bin/mcp-server.js",
+  "exports": {
+    ".": "./bin/mcp-server.js",
+    "./plugin": "./dist/plugin.js"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "extension",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node test/security.test.mjs",
+    "build": "node scripts/build-plugin.mjs",
+    "build:cws": "node build-cws-package.mjs",
+    "check:extension": "node --check extension/background.js",
+    "collect:snapshot": "node scripts/browser-snapshot-collector.mjs",
+    "collect:snapshot:cdp": "node scripts/browser-snapshot-collector-cdp.mjs",
+    "capture:docker:up": "node scripts/capture-docker-up.mjs",
+    "capture:docker:collect": "node scripts/capture-docker-collect.mjs",
+    "capture:docker:hype": "node scripts/capture-docker-collect.mjs --config examples/hyperliquid-symbols/hype-snapshot-config.json",
+    "capture:docker:hype:5m": "node scripts/capture-docker-collect.mjs --config examples/hyperliquid-symbols/hype-snapshot-config.json --timeframe 5m",
+    "capture:docker:hype:1h": "node scripts/capture-docker-collect.mjs --config examples/hyperliquid-symbols/hype-snapshot-config.json --timeframe 1h",
+    "capture:docker:hype:1d": "node scripts/capture-docker-collect.mjs --config examples/hyperliquid-symbols/hype-snapshot-config.json --timeframe 1d",
+    "capture:docker:hype:sequence": "node scripts/capture-docker-collect.mjs --config examples/hyperliquid-symbols/hype-sequence-config.json",
+    "capture:docker:latest": "node scripts/latest-chart-artifact.mjs",
+    "capture:docker:hype:latest": "node scripts/latest-chart-artifact.mjs --config examples/hyperliquid-symbols/hype-snapshot-config.json",
+    "capture:docker:down": "node scripts/capture-docker-down.mjs",
+    "capture:docker:logs": "docker compose -f docker/chromium-cdp/compose.yml logs -f chromium-cdp",
+    "test:e2e:docker-chart": "node scripts/docker-chart-e2e.mjs",
+    "build:vision-dataset": "node scripts/build-vision-dataset.mjs",
+    "runtime-event:bridge": "node scripts/runtime-event-bridge.mjs",
+    "train:vision-pattern": "python3 scripts/vision-pattern-classifier.py train",
+    "predict:vision-pattern": "python3 scripts/vision-pattern-classifier.py predict",
+    "prepublishOnly": "npm run build",
+    "publish": "node -e \"if (process.env.npm_command === 'publish') process.exit(0); require('child_process').execSync('npm publish --access public', { stdio: 'inherit' });\"",
+    "mcp": "node bin/mcp-server.js",
+    "uninstall": "node bin/cli.js uninstall",
+    "status": "node bin/cli.js status",
+    "tools": "node bin/cli.js tools",
+    "self-test": "node bin/cli.js self-test",
+    "tool-test": "bun bin/tool-test.ts"
+  },
+  "keywords": [
+    "real-browser-mcp",
+    "mcp",
+    "browser",
+    "automation",
+    "chrome",
+    "native-messaging"
+  ],
+  "author": "Benjamin Shafii",
+  "contributors": [
+    "Roku Maruyama"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ton-to-ton/real-browser-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ton-to-ton/real-browser-mcp/issues"
+  },
+  "homepage": "https://github.com/ton-to-ton/real-browser-mcp#readme",
+  "dependencies": {
+    "agent-browser": "^0.4.0",
+    "playwright-core": "^1.58.2"
+  },
+  "devDependencies": {
+    "bun-types": "^1.3.0",
+    "typescript": "^5.9.3"
+  }
+}

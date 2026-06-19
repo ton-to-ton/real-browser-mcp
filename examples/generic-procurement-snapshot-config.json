@@ -1,0 +1,213 @@
+{
+  "outputDir": "artifacts/procurement-snapshots",
+  "target": {
+    "urlIncludes": "replace-procurement-host.example",
+    "titleIncludes": "Tender"
+  },
+  "capture": {
+    "count": 1,
+    "intervalMs": 0,
+    "fullPage": true,
+    "includeSnapshot": true,
+    "includePageText": true,
+    "includeStatus": true
+  },
+  "metadata": {
+    "source": "procurement-browser-ui",
+    "label": "tender-review",
+    "symbol": null,
+    "signalContext": "procurement-review",
+    "notes": "Template for public procurement or tender portals. Focus on notices, buyer details, deadlines, document tables, and downloadable attachments across both list and detail pages."
+  },
+  "runtimeEvent": {
+    "source": "manual",
+    "type": "procurement_review"
+  },
+  "selectors": [
+    {
+      "name": "pageHeader",
+      "selector": "header",
+      "mode": "text"
+    },
+    {
+      "name": "noticeBody",
+      "selector": "main",
+      "mode": "text"
+    },
+    {
+      "name": "listingTable",
+      "selector": "main table",
+      "mode": "text"
+    },
+    {
+      "name": "searchForm",
+      "selector": "form",
+      "mode": "text"
+    },
+    {
+      "name": "deadlineText",
+      "locator": "text=Deadline",
+      "mode": "exists"
+    },
+    {
+      "name": "deadlineTextJa",
+      "locator": "text=締切",
+      "mode": "exists"
+    },
+    {
+      "name": "closingDateText",
+      "locator": "text=Closing",
+      "mode": "exists"
+    },
+    {
+      "name": "closingDateTextJa",
+      "locator": "text=受付終了",
+      "mode": "exists"
+    },
+    {
+      "name": "submissionText",
+      "locator": "text=Submission",
+      "mode": "exists"
+    },
+    {
+      "name": "submissionTextJa",
+      "locator": "text=提出",
+      "mode": "exists"
+    },
+    {
+      "name": "buyerText",
+      "locator": "text=Buyer",
+      "mode": "exists"
+    },
+    {
+      "name": "buyerTextJa",
+      "locator": "text=発注者",
+      "mode": "exists"
+    },
+    {
+      "name": "authorityText",
+      "locator": "text=Authority",
+      "mode": "exists"
+    },
+    {
+      "name": "authorityTextJa",
+      "locator": "text=調達機関",
+      "mode": "exists"
+    },
+    {
+      "name": "procedureText",
+      "locator": "text=Procedure",
+      "mode": "exists"
+    },
+    {
+      "name": "procedureTextJa",
+      "locator": "text=手続",
+      "mode": "exists"
+    },
+    {
+      "name": "referenceText",
+      "locator": "text=Reference",
+      "mode": "exists"
+    },
+    {
+      "name": "referenceTextJa",
+      "locator": "text=案件番号",
+      "mode": "exists"
+    },
+    {
+      "name": "publishedText",
+      "locator": "text=Published",
+      "mode": "exists"
+    },
+    {
+      "name": "publishedTextJa",
+      "locator": "text=公告",
+      "mode": "exists"
+    },
+    {
+      "name": "statusText",
+      "locator": "text=Status",
+      "mode": "exists"
+    },
+    {
+      "name": "statusTextJa",
+      "locator": "text=状態",
+      "mode": "exists"
+    },
+    {
+      "name": "lotText",
+      "locator": "text=Lot",
+      "mode": "exists"
+    },
+    {
+      "name": "lotTextJa",
+      "locator": "text=ロット",
+      "mode": "exists"
+    },
+    {
+      "name": "documentsTable",
+      "selector": "table",
+      "mode": "text"
+    },
+    {
+      "name": "documentsText",
+      "locator": "text=Document",
+      "mode": "exists"
+    },
+    {
+      "name": "documentsTextJa",
+      "locator": "text=資料",
+      "mode": "exists"
+    },
+    {
+      "name": "attachmentsText",
+      "locator": "text=Attachment",
+      "mode": "exists"
+    },
+    {
+      "name": "attachmentsTextJa",
+      "locator": "text=添付",
+      "mode": "exists"
+    },
+    {
+      "name": "clarificationText",
+      "locator": "text=Clarification",
+      "mode": "exists"
+    },
+    {
+      "name": "clarificationTextJa",
+      "locator": "text=質問回答",
+      "mode": "exists"
+    },
+    {
+      "name": "questionsText",
+      "locator": "text=Question",
+      "mode": "exists"
+    },
+    {
+      "name": "questionsTextJa",
+      "locator": "text=質問",
+      "mode": "exists"
+    },
+    {
+      "name": "awardText",
+      "locator": "text=Award",
+      "mode": "exists"
+    },
+    {
+      "name": "awardTextJa",
+      "locator": "text=落札",
+      "mode": "exists"
+    },
+    {
+      "name": "downloadLinks",
+      "selector": "a[href]",
+      "mode": "exists"
+    },
+    {
+      "name": "paginationButtons",
+      "selector": "button",
+      "mode": "exists"
+    }
+  ]
+}
