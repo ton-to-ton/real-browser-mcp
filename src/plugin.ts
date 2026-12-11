@@ -1,12 +1,13 @@
+import { diffRows, parseCsv, inspectControl, type Row } from "./rpa-workflow-tools.js";
 import type { Plugin } from "./local-plugin.js";
 import { tool } from "./local-plugin.js";
 import net from "net";
 import { createAgentBackend, getAgentPackageVersion, type AgentBackend } from "./agent-backend.js";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "fs";
+import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
 import { homedir, userInfo } from "os";
 import { basename, dirname, isAbsolute, join, resolve } from "path";
 import { spawn, spawnSync } from "child_process";
-import { createHash } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import { fileURLToPath } from "url";
 
 
@@ -247,7 +248,7 @@ type RpaActionType = "open_list" | "filter" | "open_detail" | "download" | "extr
   | "navigate" | "click" | "type" | "wait_for" | "select" | "press_key" | "evaluate" | "screenshot" | "scroll" | "check" | "uncheck" | "hover" | "focus" | "set_file_input"
   | "form_fill_semantic" | "form_handle_captcha" | "form_submit_semantic" | "form_verify_submission"
   | "if" | "else" | "end_if" | "for_each" | "end_for_each" | "transform"
-  | "call_workflow" | "pause";
+  | "call_workflow" | "pause" | "submit_once";
 
 type RpaWorkflowAction = {
   id?: string;
@@ -303,6 +304,8 @@ type RpaFailureKind =
   | "internal";
 
 type RpaRunActionRecord = {
+  evidence?: Awaited<ReturnType<typeof captureControlEvidence>>;
+  repair?: Awaited<ReturnType<typeof suggestControlRepair>>;
   index: number;
   id: string;
   type: RpaActionType;
@@ -356,6 +359,9 @@ type RpaRunLockRecord = {
 };
 
 type RpaRunRecord = {
+  datasets?: DatasetSnapshot[];
+  pendingSubmission?: SubmissionCheckpoint;
+  confirmedSubmissions?: Record<string, { applied: boolean; verification: string; checkpointId: string }>;
   runId: string;
   workflowName: string;
   backend: "native";
@@ -417,7 +423,7 @@ class RpaLoginRequiredError extends Error {
   }
 }
 
-const RPA_ACTION_TYPE_VALUES: RpaActionType[] = ["open_list", "filter", "open_detail", "download", "extract", "save_output", "mark_complete", "navigate", "click", "type", "wait_for", "select", "press_key", "evaluate", "screenshot", "scroll", "check", "uncheck", "hover", "focus", "set_file_input", "form_fill_semantic", "form_handle_captcha", "form_submit_semantic", "form_verify_submission", "if", "else", "end_if", "for_each", "end_for_each", "transform", "call_workflow", "pause"];
+const RPA_ACTION_TYPE_VALUES: RpaActionType[] = ["open_list", "filter", "open_detail", "download", "extract", "save_output", "mark_complete", "navigate", "click", "type", "wait_for", "select", "press_key", "evaluate", "screenshot", "scroll", "check", "uncheck", "hover", "focus", "set_file_input", "form_fill_semantic", "form_handle_captcha", "form_submit_semantic", "form_verify_submission", "if", "else", "end_if", "for_each", "end_for_each", "transform", "call_workflow", "pause", "submit_once"];
 const RPA_ACTION_TYPES = new Set<string>(RPA_ACTION_TYPE_VALUES);
 const RPA_CONTROL_FLOW_TYPES = new Set<string>(["if", "else", "end_if", "for_each", "end_for_each", "transform", "pause"]);
 
@@ -2382,6 +2388,109 @@ async function toolRequest(
   return await brokerRequest("tool", { tool: toolName, args: payload }, route);
 }
 
+type Recording = {
+  actions: RpaWorkflowAction[];
+  properties: Record<string, RpaInputSchemaProperty>;
+  tabId?: number;
+  busy: boolean;
+};
+let recording: Recording | null = null;
+
+async function recordableRequest(name: string, args: Record<string, any>): Promise<any> {
+  const draft = recording;
+  if (!draft) return toolRequest(name, args);
+  if (draft.busy) throw new Error("Wait for the current recorded operation to finish");
+  const first = !draft.actions.length;
+  const navigation = name === "navigate" || name === "open_tab";
+  if (first && !navigation) throw new Error("Start the recording with browser_navigate or browser_open_tab");
+  if (!first && (name === "open_tab" || (args.tabId !== undefined && args.tabId !== draft.tabId))) {
+    throw new Error("This recording uses one tab. Finish it before switching tabs.");
+  }
+  const action: RpaWorkflowAction = { ...cloneJsonSafe(args), type: navigation ? "navigate" : name as RpaActionType };
+  delete action.tabId;
+  delete action.active;
+  if (navigation && !args.url) throw new Error("A recorded navigation requires a URL");
+  if (navigation && !first) action.tabId = "active";
+  if (action.selector) action.repairHints = true;
+  // Stage placeholders locally until the tool has succeeded.
+  const properties: Recording["properties"] = {};
+  function parameterize(field: string) {
+    const key = field + (draft.actions.length + 1);
+    properties[key] = { type: typeof args[field] === "number" ? "number" : "string", description: `Step ${draft.actions.length + 1}: ${field}` };
+    action[field] = "{{input." + key + "}}";
+  }
+  if (name === "type") parameterize("text");
+  if (name === "select") {
+    for (const field of ["value", "label", "optionIndex"]) if (args[field] !== undefined) parameterize(field);
+  }
+  if (args.url) {
+    const url = new URL(args.url);
+    if (!["https:", "http:"].includes(url.protocol) || url.search || url.hash || url.username || url.password) parameterize("url");
+  }
+  draft.busy = true;
+  try {
+    const result = await toolRequest(name, first ? args : { ...args, tabId: draft.tabId });
+    if (first) {
+      draft.tabId = resolvedNumber(result?.tabId ?? unwrapToolContent(result)?.tabId ?? args.tabId);
+      if (!Number.isFinite(draft.tabId)) throw new Error("Browser did not report the tab ID for this recording");
+    }
+    Object.assign(draft.properties, properties);
+    draft.actions.push(action);
+    return result;
+  } finally {
+    draft.busy = false;
+  }
+}
+
+function finishRecording(name: string, save: boolean, compareBy?: string, inputNames: Record<string, string> = {}) {
+  if (!recording?.actions.length || recording.busy) throw new Error("No finished recording steps available");
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(name)) throw new Error("Use a template name of 1-80 letters, digits, hyphens or underscores");
+  const actions = cloneJsonSafe(recording.actions);
+  if (compareBy !== undefined) {
+    const download = actions.at(-1)!;
+    if (download.type !== "download" || !compareBy.trim()) throw new Error("compareBy requires a final CSV download and a key column");
+    download.compareBy = compareBy;
+    download.wait = true;
+  }
+  if (!inputNames || Array.isArray(inputNames) || typeof inputNames !== "object" ||
+      Object.keys(inputNames).some(key => !Object.hasOwn(recording!.properties, key))) {
+    throw new Error("inputNames must map existing recording input names to new names");
+  }
+  const entries = Object.entries(recording.properties).map(([key, prop]) => {
+    const next = Object.hasOwn(inputNames, key) ? inputNames[key] : key;
+    if (typeof next !== "string" || !/^[a-zA-Z][a-zA-Z0-9_]*$/.test(next) || Object.hasOwn(Object.prototype, next)) {
+      throw new Error("Invalid recording input name: " + next);
+    }
+    return [next, prop] as const;
+  });
+  const properties = Object.fromEntries(entries);
+  if (Object.keys(properties).length !== entries.length) throw new Error("Recording input names must be unique");
+  for (const action of actions) {
+    for (const [field, value] of Object.entries(action)) {
+      const placeholder = typeof value === "string" && /^\{\{input\.(\w+)\}\}$/.exec(value);
+      if (placeholder && Object.hasOwn(inputNames, placeholder[1])) action[field] = "{{input." + inputNames[placeholder[1]] + "}}";
+    }
+  }
+  const inputSchema = { properties, required: Object.keys(properties) };
+  const template = { name, title: name, description: "Recorded browser workflow",
+    inputs: Object.entries(properties).map(([name, prop]) => ({ name, description: prop.description, required: true })),
+    inputSchema, workflow: { name, inputSchema, actions } };
+  normalizeRpaWorkflow(template.workflow);
+  if (!save) return { saved: false, template };
+  if (getAllRpaTemplates().some(template => template.name === name)) throw new Error("Template name already exists");
+  mkdirSync(CUSTOM_TEMPLATES_DIR, { recursive: true });
+  const path = join(CUSTOM_TEMPLATES_DIR, name + ".json");
+  const temporary = path + "." + randomUUID() + ".tmp";
+  try {
+    writeFileSync(temporary, JSON.stringify(template, null, 2), "utf8");
+    linkSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+  recording = null;
+  return { saved: true, path, template };
+}
+
 async function statusRequest(): Promise<any> {
   if (useAgentBackend()) {
     const state = getCurrentAgentContextState();
@@ -4185,10 +4294,25 @@ function readRpaProfileLock(profileId: string): RpaRunLockRecord | null {
   }
 }
 
+function writeRpaJson(path: string, value: unknown): void {
+  const temporary = path + "." + randomUUID() + ".tmp";
+  try {
+    writeFileSync(temporary, JSON.stringify(value, null, 2), "utf8");
+    renameSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+
+function cancellationMarker(record: RpaRunRecord): string | null {
+  if (!record.profileId || !record.lockId) return null;
+  return join(getRpaProfileLockDirectory(record.profileId, { create: false }), safeIdPart(record.lockId, "run") + ".cancel");
+}
+
 function writeRpaProfileLock(lock: RpaRunLockRecord): RpaRunLockRecord {
   const dir = getRpaProfileLockDirectory(lock.profileId, { create: true });
   const next = { ...lock, updatedAt: nowIso() };
-  writeFileSync(join(dir, "lock.json"), JSON.stringify(next, null, 2), "utf8");
+  writeRpaJson(join(dir, "lock.json"), next);
   return next;
 }
 
@@ -4246,13 +4370,21 @@ function findRpaRunRecordAcrossSessions(
 
 function isRpaProfileLockStale(lock: RpaRunLockRecord | null): boolean {
   if (!lock?.runId) return true;
-  // If the owning process is no longer alive, the lock is stale regardless of run status
-  if (Number.isFinite(lock.pid) && lock.pid > 0) {
+  // During a resume handoff the claimant may exit before it updates lock.json.
+  // The reservation contains the new PID from the instant it becomes visible.
+  let pid = lock.pid;
+  try {
+    const resumer = Number(readFileSync(join(getRpaProfileLockDirectory(lock.profileId, { create: false }), "resuming"), "utf8"));
+    if (Number.isInteger(resumer) && resumer > 0) pid = resumer;
+  } catch {
+    // Most locks have no active resume reservation.
+  }
+  if (Number.isInteger(pid) && pid > 0) {
     try {
-      process.kill(lock.pid, 0); // signal 0: existence check, does not actually kill
-    } catch {
-      // Process does not exist — lock is stale
-      return true;
+      process.kill(pid, 0);
+      return false;
+    } catch (error: any) {
+      return error?.code === "ESRCH";
     }
   }
   const located = findRpaRunRecordAcrossSessions(lock.runId);
@@ -4272,6 +4404,11 @@ function isProcessAlive(pid: any): boolean {
 
 function reconcileLoadedRpaRunRecord(record: RpaRunRecord | null): RpaRunRecord | null {
   if (!record) return null;
+  const marker = cancellationMarker(record);
+  if (record.status === "running" && marker && existsSync(marker)) {
+    record.cancelRequested = true;
+    record.status = "cancel_requested";
+  }
   const owningPid = resolvedNumber(record.startedBy?.pid);
   if (record.status === "cancel_requested") {
     const lock = record.profileId ? readRpaProfileLock(record.profileId) : null;
@@ -4314,7 +4451,7 @@ function acquireRpaProfileLock({
   existingLockId?: string | null;
 }): RpaRunLockRecord {
   const requestedLockId =
-    typeof existingLockId === "string" && existingLockId.trim() ? existingLockId.trim() : `rpa-lock-${safeIdPart(runId, "run")}`;
+    typeof existingLockId === "string" && existingLockId.trim() ? existingLockId.trim() : `rpa-lock-${randomUUID()}`;
   const base: RpaRunLockRecord = {
     lockId: requestedLockId,
     runId,
@@ -4336,18 +4473,38 @@ function acquireRpaProfileLock({
     }
 
     const current = readRpaProfileLock(profileId);
-    if (current?.runId === runId) {
-      return writeRpaProfileLock({
-        ...current,
-        lockId: current.lockId || requestedLockId,
-        hostId: hostId || current.hostId || null,
-        profileLabel: profileLabel || current.profileLabel || null,
-        sessionId,
-        pid: process.pid,
-      });
+    if (current?.runId === runId && current.lockId === existingLockId && !isRpaProfileLockStale(current) &&
+        findRpaRunRecordAcrossSessions(runId)?.record.status === "needs_input") {
+      const reservation = join(getRpaProfileLockDirectory(profileId), "resuming");
+      const temporary = reservation + "." + randomUUID();
+      try {
+        writeFileSync(temporary, String(process.pid), "utf8");
+        linkSync(temporary, reservation);
+      } catch (error: any) {
+        if (error?.code === "EEXIST") throw new Error("The foreground profile is already resuming this run");
+        throw error;
+      } finally {
+        rmSync(temporary, { force: true });
+      }
+      try {
+        if (findRpaRunRecordAcrossSessions(runId)?.record.status !== "needs_input") {
+          throw new Error("This run is no longer paused");
+        }
+        return writeRpaProfileLock({
+          ...current,
+          lockId: current.lockId || requestedLockId,
+          hostId: hostId || current.hostId || null,
+          profileLabel: profileLabel || current.profileLabel || null,
+          sessionId,
+          pid: process.pid,
+        });
+      } catch (error) {
+        rmSync(reservation, { force: true });
+        throw error;
+      }
     }
     if (!current || isRpaProfileLockStale(current)) {
-      removeRpaProfileLock(profileId);
+      if (current) removeRpaProfileLock(profileId, { lockId: current.lockId });
       continue;
     }
     const label = current.profileLabel || profileLabel || profileId;
@@ -4414,7 +4571,7 @@ function saveRpaRunRecord(record: RpaRunRecord): RpaRunRecord {
     updatedAt: nowIso(),
     eventLogPath: record.eventLogPath || getRpaRunEventPath(record.runId),
   };
-  writeFileSync(targetPath, JSON.stringify(next, null, 2), "utf8");
+  writeRpaJson(targetPath, next);
   removeDuplicateRpaRunRecords(record.runId, targetPath);
   syncRpaProfileLock(next);
   return next;
@@ -4434,6 +4591,13 @@ function loadRawRpaRunRecord(runId: string, options?: { acrossSessions?: boolean
 }
 
 async function saveTerminalRpaRunRecord(record: RpaRunRecord): Promise<RpaRunRecord> {
+  const marker = cancellationMarker(record);
+  if (marker && existsSync(marker)) {
+    record.cancelRequested = true;
+    record.status = "cancelled";
+    record.failureKind = undefined;
+    record.lastError = "RPA run cancelled by operator.";
+  }
   const previous = loadRawRpaRunRecord(record.runId, { acrossSessions: true });
   const saved = saveRpaRunRecord(record);
   if (isTerminalRpaStatus(saved.status) && !isTerminalRpaStatus(previous?.status as RpaRunStatus)) {
@@ -4659,17 +4823,19 @@ function getValueAtPath(root: any, path: string): any {
   return current;
 }
 
-function resolveTemplateValue(value: any, context: Record<string, any>, options?: { preserveUnknown?: boolean }): any {
+function resolveTemplateValue(value: any, context: Record<string, any>, options?: { preserveUnknown?: boolean; inputOnly?: boolean }): any {
   const preserveUnknown = options?.preserveUnknown !== false;
   if (typeof value === "string") {
     const matches = Array.from(value.matchAll(/\{\{\s*([^}]+)\s*\}\}/g));
     if (!matches.length) return value;
     const trimmed = value.trim();
     if (matches.length === 1 && matches[0][0] === trimmed && trimmed.length === value.length) {
+      if (options?.inputOnly && !/^input(?:\.|$)/.test(matches[0][1].trim())) return value;
       const resolved = cloneJsonSafe(getValueAtPath(context, matches[0][1]));
       return resolved === undefined && preserveUnknown ? value : resolved;
     }
     return value.replace(/\{\{\s*([^}]+)\s*\}\}/g, (_match, expr) => {
+      if (options?.inputOnly && !/^input(?:\.|$)/.test(expr.trim())) return _match;
       const resolved = getValueAtPath(context, expr);
       if (resolved === undefined) return preserveUnknown ? `{{${expr}}}` : "";
       if (resolved == null) return "";
@@ -4930,6 +5096,70 @@ function evaluateRpaCondition(condition: any, context: Record<string, any>): boo
   return true;
 }
 
+type DatasetSnapshot = { step: number; actionId: string; series: string; key: string; path: string };
+
+function previousRuns(record: RpaRunRecord) {
+  return listRpaRunRecords().filter(run => run.runId !== record.runId && run.profileId === record.profileId &&
+    run.workflowName === record.workflowName && run.status === "completed")
+    .sort((a, b) => String(b.finishedAt).localeCompare(String(a.finishedAt)) || b.runId.localeCompare(a.runId));
+}
+
+function compareRunRows(record: RpaRunRecord, step: number, rows: Row[], key: string, series = "") {
+  if (!key?.trim()) throw new Error("A comparison requires a key column");
+  const actionId = record.actions[step].id;
+  const matches = (s: DatasetSnapshot) => s.step === step && s.actionId === actionId && s.key === key && s.series === series;
+  let previous: { runId: string; path: string } | undefined;
+  for (const run of previousRuns(record)) {
+    const snapshot = run.datasets?.find(matches);
+    if (snapshot) {
+      previous = { runId: run.runId, path: snapshot.path };
+      break;
+    }
+  }
+  const before = previous ? JSON.parse(readFileSync(previous.path, "utf8")) : rows;
+  const changes = diffRows(before, rows, key);
+  const path = resolveArtifactPath(undefined, sessionId, "rows-" + randomUUID(), "json");
+  writeRpaJson(path, rows);
+  record.datasets = [...(record.datasets || []).filter(s => !matches(s)), { step, actionId, key, series, path }];
+  return { baseline: !previous, previousRunId: previous?.runId ?? null, rowCount: rows.length, ...changes };
+}
+
+function actionTab(record: RpaRunRecord, action: RpaWorkflowAction) {
+  return action.tabId === undefined ? resolvedNumber(record.outputs.activeTabId) : resolveRpaTabReference(action.tabId, record.outputs);
+}
+
+async function inspectActionControl(record: RpaRunRecord, action: RpaWorkflowAction, reference?: any) {
+  const tabId = actionTab(record, action);
+  if (tabId === undefined) return null;
+  const data = await toolRequest("evaluate", { tabId, expression: "(" + inspectControl.toString() + ")",
+    args: { selector: action.selector || action.locator, index: action.index, reference } },
+    { contextId: record.contextId, hostId: record.hostId, allowLaunch: false });
+  return parseEvaluatePayload(unwrapToolContent(data));
+}
+
+async function captureControlEvidence(record: RpaRunRecord, action: RpaWorkflowAction, index: number) {
+  try {
+    const control = await inspectActionControl(record, action);
+    if (!control) return undefined;
+    const screenshot = await captureRpaStepScreenshot(record, index, { contextId: record.contextId, hostId: record.hostId },
+      actionTab(record, action), "reference");
+    return { selector: action.selector || action.locator, control, screenshot: screenshot?.path };
+  } catch {
+    return undefined;
+  }
+}
+
+async function suggestControlRepair(record: RpaRunRecord, action: RpaWorkflowAction, index: number, currentScreenshot?: string) {
+  const selector = action.selector || action.locator;
+  for (const run of previousRuns(record)) {
+    const prior = run.actions[index];
+    if (prior?.id !== record.actions[index].id || prior.type !== action.type || !prior.evidence || prior.evidence.selector !== selector) continue;
+    const candidates = await inspectActionControl(record, action, prior.evidence.control);
+    return { referenceRunId: run.runId, reference: prior.evidence, currentScreenshot, candidates: Array.isArray(candidates) ? candidates : [] };
+  }
+  return { currentScreenshot, candidates: [], reason: "No matching successful step with repair evidence" };
+}
+
 function executeRpaTransform(
   action: RpaWorkflowAction,
   runtimeCtx: Record<string, any>,
@@ -4954,6 +5184,12 @@ function executeRpaTransform(
 
   let result: any;
   switch (op) {
+    case "compare_rows": {
+      if (!outputKey || !field) throw new Error("compare_rows requires field and outputKey");
+      const series = resolvedString(resolveTemplateValue(action.series, runtimeCtx, { preserveUnknown: false }));
+      result = compareRunRows(record, runtimeCtx.run.currentAction, source, field, series);
+      break;
+    }
     case "set": {
       // Set a value directly: { op: "set", value: ..., outputKey: "myKey" }
       result = value !== undefined ? cloneJsonSafe(value) : cloneJsonSafe(source);
@@ -5100,6 +5336,13 @@ function normalizeRpaWorkflow(workflow: any, _callDepth = 0): RpaWorkflowDefinit
     const type = resolvedString(action?.type);
     if (!type) {
       throw new Error("Each workflow action requires a type");
+    }
+    if (type === "submit_once" && (!resolvedString(action.selector) || !resolvedString(action.sourceUrl) ||
+        !resolvedString(action.receipt?.url) || !resolvedString(action.receipt?.selector) || !resolvedString(action.receipt?.text))) {
+      throw new Error("submit_once requires selector, sourceUrl, and receipt.url, receipt.selector and receipt.text");
+    }
+    if (action.compareBy !== undefined && (type !== "download" || !resolvedString(action.compareBy) || action.wait === false)) {
+      throw new Error("compareBy requires a completed download and a key column");
     }
     if (!isSupportedRpaActionType(type)) {
       throw new Error(`Unsupported RPA action type: ${type}. Supported types: ${RPA_ACTION_TYPE_VALUES.join(", ")}`);
@@ -5367,7 +5610,7 @@ function getAllRpaTemplates(): RpaTemplateDefinition[] {
 
 function resolveNamedRpaTemplateWorkflow(template: RpaTemplateDefinition, input: Record<string, any>, options?: { preserveUnknown?: boolean; callDepth?: number }): RpaWorkflowDefinition {
   validateRpaTemplateInput(template, input, { allowPlaceholder: options?.preserveUnknown === true });
-  const resolvedWorkflow = resolveTemplateValue(template.workflow, { input }, { preserveUnknown: options?.preserveUnknown !== false });
+  const resolvedWorkflow = resolveTemplateValue(template.workflow, { input }, { preserveUnknown: options?.preserveUnknown !== false, inputOnly: true });
   if (template.inputSchema && !resolvedWorkflow?.inputSchema) {
     resolvedWorkflow.inputSchema = cloneJsonSafe(template.inputSchema);
   }
@@ -5716,13 +5959,14 @@ function createRpaArtifact(kind: BrowserTaskArtifactRecord["kind"], value: Recor
  * Best-effort screenshot capture when an RPA action fails.
  * Returns the artifact record if successful, or null on any error.
  */
-async function captureRpaFailureScreenshot(
+async function captureRpaStepScreenshot(
   record: RpaRunRecord,
   actionIndex: number,
-  requestOptions?: ToolRequestOptions
+  requestOptions?: ToolRequestOptions,
+  activeTabId = resolvedNumber(record.outputs?.activeTabId),
+  kind: "failure" | "reference" = "failure"
 ): Promise<BrowserTaskArtifactRecord | null> {
   try {
-    const activeTabId = resolvedNumber(record.outputs?.activeTabId);
     if (!Number.isFinite(activeTabId)) return null;
     const screenshotResult = unwrapToolContent(
       await toolRequest("screenshot", { tabId: activeTabId }, requestOptions)
@@ -5732,14 +5976,14 @@ async function captureRpaFailureScreenshot(
     const filePath = resolveArtifactPath(
       undefined,
       sessionId,
-      `rpa-failure-step${actionIndex + 1}`,
+      `rpa-${kind}-step${actionIndex + 1}-${randomUUID()}`,
       "png"
     );
     const written = writeDataUrlArtifact(filePath, dataUrl);
     return createRpaArtifact("screenshot", {
       path: written.path,
-      filename: `failure-step${actionIndex + 1}.png`,
-      value: { failureCapture: true, actionIndex, sizeBytes: written.sizeBytes },
+      filename: `${kind}-step${actionIndex + 1}.png`,
+      value: { failureCapture: kind === "failure", actionIndex, sizeBytes: written.sizeBytes },
     });
   } catch (_) {
     return null;
@@ -6063,6 +6307,8 @@ async function executeRpaDownload(args: Record<string, any>): Promise<RpaActionR
         url,
         wait: resolvedBoolean(actionArgs.wait) !== false,
         filename: resolvedString(actionArgs.filename),
+        index: actionArgs.index, timeoutMs: actionArgs.timeoutMs, pollMs: actionArgs.pollMs,
+        conflictAction: actionArgs.conflictAction, saveAs: actionArgs.saveAs,
         downloadTimeoutMs: resolvedNumber(actionArgs.downloadTimeoutMs),
       },
       requestOptions
@@ -6259,7 +6505,7 @@ async function executeRpaClick(args: Record<string, any>): Promise<RpaActionResu
   if (!Number.isFinite(tabId)) throw new Error("click requires tabId");
   const selector = normalizeSelectorInput(actionArgs.selector, actionArgs.locator);
   if (!selector) throw new Error("click requires selector or locator");
-  await toolRequest("click", { tabId, selector }, requestOptions);
+  await toolRequest("click", { tabId, selector, index: actionArgs.index, timeoutMs: actionArgs.timeoutMs, pollMs: actionArgs.pollMs }, requestOptions);
   const waitMs = resolvedNumber(actionArgs.waitMs);
   if (Number.isFinite(waitMs) && waitMs! > 0) {
     await toolRequest("wait", { tabId, ms: waitMs }, requestOptions);
@@ -6279,10 +6525,10 @@ async function executeRpaType(args: Record<string, any>): Promise<RpaActionResul
   if (!Number.isFinite(tabId)) throw new Error("type requires tabId");
   const selector = normalizeSelectorInput(actionArgs.selector, actionArgs.locator);
   if (!selector) throw new Error("type requires selector or locator");
-  const text = resolvedString(actionArgs.text);
-  if (text === undefined) throw new Error("type requires text");
+  const text = actionArgs.text;
+  if (typeof text !== "string") throw new Error("type requires text");
   await toolRequest("type", {
-    tabId, selector, text,
+    tabId, selector, text, index: actionArgs.index, timeoutMs: actionArgs.timeoutMs, pollMs: actionArgs.pollMs,
     clear: resolvedBoolean(actionArgs.clear) !== false,
   }, requestOptions);
   const info = await ensureRpaTabInfo(Number(tabId), contextId, requestOptions);
@@ -6300,10 +6546,11 @@ async function executeRpaWaitFor(args: Record<string, any>): Promise<RpaActionRe
   const selector = normalizeSelectorInput(actionArgs.selector, actionArgs.locator);
   const ms = resolvedNumber(actionArgs.ms) || resolvedNumber(actionArgs.waitMs);
   const timeoutMs = resolvedNumber(actionArgs.timeoutMs) || 10000;
+  const workflowDeadline = resolvedNumber(args.__rpaDeadline) ?? Infinity;
 
   if (selector && Number.isFinite(tabId)) {
     // Wait for a selector to appear by polling query
-    const deadline = Date.now() + timeoutMs;
+    const deadline = Math.min(Date.now() + timeoutMs, workflowDeadline);
     const pollInterval = resolvedNumber(actionArgs.pollMs) || 250;
     let found = false;
     while (Date.now() < deadline) {
@@ -6318,7 +6565,7 @@ async function executeRpaWaitFor(args: Record<string, any>): Promise<RpaActionRe
       } catch (_) {
         // selector not found yet, keep polling
       }
-      await sleep(pollInterval);
+      await sleep(Math.min(pollInterval, Math.max(0, deadline - Date.now())));
     }
     if (!found) throw new Error(`wait_for: selector "${selector}" not found within ${timeoutMs}ms`);
     const info = await ensureRpaTabInfo(Number(tabId), contextId, requestOptions);
@@ -6329,7 +6576,8 @@ async function executeRpaWaitFor(args: Record<string, any>): Promise<RpaActionRe
     };
   } else if (Number.isFinite(ms) && ms! > 0) {
     // Static wait
-    await sleep(ms!);
+    await sleep(Math.min(ms!, Math.max(0, workflowDeadline - Date.now())));
+    if (Date.now() >= workflowDeadline) throw new Error("Workflow deadline reached during wait_for");
     const result: RpaActionResult = { actionType: "wait_for", data: { ms } };
     if (Number.isFinite(tabId)) {
       const info = await ensureRpaTabInfo(Number(tabId), contextId, requestOptions);
@@ -6352,9 +6600,9 @@ async function executeRpaSelect(args: Record<string, any>): Promise<RpaActionRes
   if (!Number.isFinite(tabId)) throw new Error("select requires tabId");
   const selector = normalizeSelectorInput(actionArgs.selector, actionArgs.locator);
   if (!selector) throw new Error("select requires selector or locator");
-  const selectArgs: Record<string, any> = { tabId, selector };
-  if (actionArgs.value !== undefined) selectArgs.value = resolvedString(actionArgs.value);
-  if (actionArgs.label !== undefined) selectArgs.label = resolvedString(actionArgs.label);
+  const selectArgs: Record<string, any> = { tabId, selector, index: actionArgs.index, timeoutMs: actionArgs.timeoutMs, pollMs: actionArgs.pollMs };
+  if (actionArgs.value !== undefined) selectArgs.value = actionArgs.value;
+  if (actionArgs.label !== undefined) selectArgs.label = actionArgs.label;
   if (actionArgs.optionIndex !== undefined) selectArgs.optionIndex = resolvedNumber(actionArgs.optionIndex);
   await toolRequest("select", selectArgs, requestOptions);
   const info = await ensureRpaTabInfo(Number(tabId), contextId, requestOptions);
@@ -7318,7 +7566,7 @@ async function executeCompiledRpaAction(
   actionRecord: RpaRunActionRecord,
   action: RpaWorkflowAction,
   actionIndex: number,
-  options?: { hostId?: string | null; profileId?: string | null }
+  options?: { hostId?: string | null; profileId?: string | null; deadline?: number }
 ): Promise<{ taskRecord: BrowserTaskRecord; result: RpaActionResult; step: BrowserTaskStep; resolvedAction: RpaWorkflowAction }> {
   const resolvedAction = resolveTemplateValue(action, buildRpaRuntimeContext(record, actionIndex), { preserveUnknown: true });
   if (resolvedAction && resolvedAction.tabId !== undefined) {
@@ -7355,9 +7603,12 @@ async function executeCompiledRpaAction(
     allowLaunch: false,
   });
   const retryPolicy = getRpaActionRetryPolicy(record.workflow, resolvedAction);
+  const deadline = options?.deadline ?? Infinity;
+  if (resolvedAction.type === "wait_for" && Number.isFinite(deadline)) step.args!.__rpaDeadline = deadline;
   let attempt = 0;
   let lastError: any = null;
   while (attempt < retryPolicy.attempts) {
+    if (workflowInterruption(record, deadline)) throw new Error("Workflow interrupted before action attempt");
     attempt += 1;
     actionRecord.attemptCount = attempt;
     try {
@@ -7391,7 +7642,7 @@ async function executeCompiledRpaAction(
       lastError = error;
       if (!shouldRetryRpaAction(resolvedAction, error) || attempt >= retryPolicy.attempts) break;
       if (retryPolicy.waitMs > 0) {
-        await sleep(retryPolicy.waitMs);
+        await sleep(Math.min(retryPolicy.waitMs, Math.max(0, deadline - Date.now())));
       }
     }
   }
@@ -7602,8 +7853,21 @@ function assertRpaBackend(requestedBackend?: string): void {
   }
 }
 
-async function isRpaRunCancellationRequested(runId: string): Promise<boolean> {
-  return loadRpaRunRecord(runId, { acrossSessions: true })?.cancelRequested === true;
+function workflowInterruption(record: RpaRunRecord, deadline: number): "cancelled" | "timeout" | null {
+  const marker = cancellationMarker(record);
+  if (record.cancelRequested || (marker && existsSync(marker))) return "cancelled";
+  return Date.now() >= deadline ? "timeout" : null;
+}
+
+async function stopRpaRun(record: RpaRunRecord, index: number, reason: "cancelled" | "timeout", timeoutMs?: number): Promise<RpaRunRecord> {
+  record.cancelRequested = reason === "cancelled";
+  record.status = record.cancelRequested ? "cancelled" : "failed";
+  record.failureKind = record.cancelRequested ? undefined : "internal";
+  record.currentAction = index;
+  record.finishedAt = nowIso();
+  record.lastError = record.cancelRequested ? "RPA run cancelled by operator." : `Workflow timed out after ${timeoutMs}ms`;
+  await cleanupRpaRunTabs(record);
+  return saveTerminalRpaRunRecord(record);
 }
 
 function getNamedRpaTabId(outputs: Record<string, any> | null | undefined, name: string): number | undefined {
@@ -7855,12 +8119,114 @@ async function runRpaBatchWorkflow({
   };
 }
 
+type SubmissionCheckpoint = {
+  id: string; index: number; tabId: number; sourceUrl: string; selector: string;
+  receipt: { url: string; selector: string; text: string; openHistory: boolean };
+  dispatchError?: string;
+};
+
+function httpPage(value: unknown): string {
+  const url = new URL(String(value));
+  if (!["http:", "https:"].includes(url.protocol)) throw new Error("Submission checks require HTTP(S) URLs");
+  return url.href;
+}
+
+function makeSubmission(record: RpaRunRecord, index: number, action: RpaWorkflowAction): SubmissionCheckpoint {
+  const tabId = actionTab(record, action);
+  if (!Number.isInteger(tabId) || !resolvedString(action.selector) || !resolvedString(action.receipt?.selector) ||
+      !resolvedString(action.receipt?.text)) throw new Error("submit_once requires an active tab, CSS selectors and nonempty receipt text");
+  return { id: randomUUID(), index, tabId: tabId!, sourceUrl: httpPage(action.sourceUrl), selector: action.selector,
+    receipt: { url: httpPage(action.receipt.url), selector: action.receipt.selector,
+      text: action.receipt.text.trim(), openHistory: action.receipt.openHistory === true } };
+}
+
+async function verifyReceipt(record: RpaRunRecord, checkpoint: SubmissionCheckpoint): Promise<boolean> {
+  const options = { contextId: record.contextId, hostId: record.hostId, allowLaunch: false };
+  let historyTab: number | undefined;
+  try {
+    if (checkpoint.receipt.openHistory) {
+      const raw = await toolRequest("open_tab", { url: checkpoint.receipt.url, active: false }, options);
+      historyTab = resolvedNumber(raw?.tabId ?? unwrapToolContent(raw)?.tabId);
+      if (!historyTab) return false;
+    }
+    const result = await toolRequest("evaluate", {
+      tabId: historyTab ?? checkpoint.tabId,
+      expression: `(_el, receipt) => location.href === receipt.url &&
+        Array.from(document.querySelectorAll(receipt.selector)).some(el =>
+          el.getClientRects().length > 0 && el.textContent.trim() === receipt.text)`,
+      args: checkpoint.receipt,
+    }, options);
+    return unwrapToolContent(result) === true;
+  } catch {
+    return false;
+  } finally {
+    if (historyTab) await toolRequest("close_tab", { tabId: historyTab }, options).catch(() => {});
+  }
+}
+
+async function executeSubmission(record: RpaRunRecord, index: number, action: RpaWorkflowAction, deadline: number, timeoutMs?: number, confirmedCheckpoint?: string) {
+  const loopIndices = (record.outputs._loopStack || []).map((frame: any) => frame.index);
+  const operationKey = [index, ...loopIndices].join("-");
+  const confirmed = record.confirmedSubmissions?.[operationKey];
+  if (confirmed) {
+    const step = record.actions[index];
+    step.status = "completed";
+    step.result = confirmed;
+    mergeRpaActionResult(record, action, { actionType: "submit_once", data: confirmed }, index);
+    saveRpaRunRecord(record);
+    return null;
+  }
+  const saved = record.pendingSubmission;
+  const checkpoint = saved || makeSubmission(record, index, resolveTemplateValue(action, buildRpaRuntimeContext(record, index)));
+  if (checkpoint.index !== index) throw new Error("Submission checkpoint belongs to another step");
+  const step = record.actions[index];
+  let applied = confirmedCheckpoint === checkpoint.id;
+  if (!applied) applied = await verifyReceipt(record, checkpoint);
+  const beforeDispatch = workflowInterruption(record, deadline);
+  if (beforeDispatch) return stopRpaRun(record, index, beforeDispatch, timeoutMs);
+  if (!saved && !applied) {
+    // Persist intent before the only dispatch. A lost reply or process exit always goes to verification.
+    record.pendingSubmission = checkpoint;
+    step.attemptCount = 1;
+    saveRpaRunRecord(record);
+    try {
+      await toolRequest("click_once", { tabId: checkpoint.tabId, selector: checkpoint.selector, sourceUrl: checkpoint.sourceUrl },
+        { contextId: record.contextId, hostId: record.hostId, allowLaunch: false });
+    } catch (error) {
+      checkpoint.dispatchError = error instanceof Error ? error.message : String(error);
+    }
+    applied = await verifyReceipt(record, checkpoint);
+  }
+  const afterCheck = workflowInterruption(record, deadline);
+  if (afterCheck) return stopRpaRun(record, index, afterCheck, timeoutMs);
+  if (!applied) {
+    record.status = "needs_input";
+    step.status = "needs_input";
+    record.currentAction = index;
+    record.outputs._pauseMessage = "Check the transaction receipt. Resume to inspect it again, or pass confirmedCheckpoint after verifying it manually.";
+    return saveNeedsInputRpaRunRecord(record, "submission_unconfirmed");
+  }
+  const result = { applied: true, verification: confirmedCheckpoint === checkpoint.id ? "operator" : "receipt", checkpointId: checkpoint.id };
+  step.result = result;
+  step.status = "completed";
+  step.finishedAt = nowIso();
+  mergeRpaActionResult(record, action, { actionType: "submit_once", data: result }, index);
+  (record.confirmedSubmissions ??= {})[operationKey] = result;
+  delete record.pendingSubmission;
+  delete record.outputs._pauseMessage;
+  record.currentAction = null;
+  saveRpaRunRecord(record);
+  await reportRpaActionCompleted(record, action, step, index);
+  return null;
+}
+
 async function runRpaWorkflow({
   workflow,
   input,
   contextId,
   runId,
   resume = false,
+  confirmedCheckpoint,
   maxSteps,
   timeoutMs,
   backend,
@@ -7873,6 +8239,7 @@ async function runRpaWorkflow({
   contextId?: string;
   runId?: string;
   resume?: boolean;
+  confirmedCheckpoint?: string;
   maxSteps?: number;
   timeoutMs?: number;
   backend?: string;
@@ -7889,6 +8256,12 @@ async function runRpaWorkflow({
   const resolvedRunId = safeIdPart(runId, "") || generateContextId("rpa");
   const normalizedInput = cloneJsonSafe(input) || {};
   let record = loadRpaRunRecord(resolvedRunId, { acrossSessions: true });
+  if (record?.pendingSubmission && !resume && !dryRun) {
+    throw new Error("This run has an unresolved submission. Resume to check its receipt.");
+  }
+  if (confirmedCheckpoint !== undefined && (!resume || !confirmedCheckpoint || record?.pendingSubmission?.id !== confirmedCheckpoint)) {
+    throw new Error("confirmedCheckpoint must match the pending submission on the resumed run");
+  }
   let resolvedWorkflow: RpaWorkflowDefinition | null = null;
   if (resume && (dryRun || delayMs !== undefined || scheduleAt !== undefined)) {
     throw new Error("resume=true cannot be combined with dryRun, delayMs, or scheduleAt");
@@ -7988,10 +8361,13 @@ async function runRpaWorkflow({
     profileId: target.profileId,
     hostId: target.hostId,
     profileLabel: target.profileLabel,
-    existingLockId: record?.lockId || null,
+    existingLockId: hadRunLock ? record?.lockId : null,
   });
   let binding: { hostId: string; profileId: string; profileLabel: string | null };
   let initialRecordSaved = false;
+  const releaseResumeReservation = () => {
+    if (hadRunLock) rmSync(join(getRpaProfileLockDirectory(target.profileId), "resuming"), { force: true });
+  };
   try {
     binding = await resolveRpaExecutionBinding(normalizedContextId || record?.contextId, {
       allowLaunch: false,
@@ -8003,6 +8379,7 @@ async function runRpaWorkflow({
       throw new Error("Cannot resume the RPA run on a different foreground profile.");
     }
   } catch (error) {
+    releaseResumeReservation();
     if (!hadRunLock) {
       removeRpaProfileLock(target.profileId, { lockId: lock.lockId });
     }
@@ -8010,6 +8387,14 @@ async function runRpaWorkflow({
   }
 
   try {
+    if (resume && record) {
+      const latest = loadRpaRunRecord(resolvedRunId, { acrossSessions: true });
+      if (!latest || stableJsonStringify(latest) !== stableJsonStringify(record)) {
+        throw new Error("Run changed during resume preparation; inspect the latest checkpoint and resume again.");
+      }
+    } else if (loadRawRpaRunRecord(resolvedRunId, { acrossSessions: true })?.pendingSubmission) {
+      throw new Error("This run has an unresolved submission. Resume to check its receipt.");
+    }
     if (!record) {
       record = createRpaRunRecord({
         runId: resolvedRunId,
@@ -8058,8 +8443,9 @@ async function runRpaWorkflow({
       record.scheduledAt = effectiveScheduleAt;
     }
     record.startedAt = record.startedAt || nowIso();
+    if (resume && record.status === "cancelled" && record.pendingSubmission) record.cancelRequested = false;
     record.status = "running";
-    record.currentAction = null;
+    if (!resume) record.currentAction = null;
     record.lastError = undefined;
     record.failureKind = undefined;
     record.cancelRequested = record.cancelRequested === true;
@@ -8080,7 +8466,9 @@ async function runRpaWorkflow({
     });
     queueBestEffortTask(() => invokeRpaHook("before_run", beforeRunHookPayload));
     initialRecordSaved = true;
+    releaseResumeReservation();
   } catch (error) {
+    releaseResumeReservation();
     if (!initialRecordSaved && !hadRunLock) {
       removeRpaProfileLock(target.profileId, { lockId: lock.lockId });
     }
@@ -8094,38 +8482,23 @@ async function runRpaWorkflow({
   let remainingSteps = Number.isFinite(maxSteps) ? Math.max(1, Number(maxSteps)) : Infinity;
   const workflowDeadline = Number.isFinite(timeoutMs) && timeoutMs! > 0 ? Date.now() + timeoutMs! : Infinity;
   let continuedErrorCount = getPersistedRpaContinuedErrorCount(record);
-  const preparedLoopResumeIndex = resume ? prepareLoopResumeState(record) : null;
+  const preparedLoopResumeIndex = record.pendingSubmission?.index ?? (resume ? prepareLoopResumeState(record) : null);
   const startIndex = resume
     ? preparedLoopResumeIndex ?? (Number.isFinite(record.currentAction) ? Math.max(0, Number(record.currentAction)) : 0)
     : 0;
+  let skipCheckpointedActions = resume;
   for (let index = startIndex; index < record.workflow.actions.length; index++) {
     const action = record.workflow.actions[index];
     const actionRecord = record.actions[index];
     if (!actionRecord) continue;
-    if (resume && shouldSkipRpaActionOnResume(actionRecord)) continue;
+    if (skipCheckpointedActions && shouldSkipRpaActionOnResume(actionRecord)) continue;
+    const interruption = workflowInterruption(record, workflowDeadline);
+    if (interruption) return stopRpaRun(record, index, interruption, timeoutMs);
     if (remainingSteps <= 0) {
       record.status = "needs_input";
       record.currentAction = index;
       return saveNeedsInputRpaRunRecord(record, "max_steps_reached");
     }
-    if (Date.now() >= workflowDeadline) {
-      record.status = "failed";
-      record.currentAction = index;
-      record.finishedAt = nowIso();
-      record.lastError = `Workflow timed out after ${timeoutMs}ms`;
-      record.failureKind = "internal";
-      await cleanupRpaRunTabs(record);
-      return saveTerminalRpaRunRecord(record);
-    }
-    if (await isRpaRunCancellationRequested(record.runId)) {
-      record.status = "cancelled";
-      record.currentAction = index;
-      record.finishedAt = nowIso();
-      record.lastError = "RPA run cancelled by operator.";
-      await cleanupRpaRunTabs(record);
-      return saveTerminalRpaRunRecord(record);
-    }
-
     record.currentAction = index;
     actionRecord.status = "running";
     actionRecord.startedAt = nowIso();
@@ -8147,6 +8520,29 @@ async function runRpaWorkflow({
       run: record,
     });
     queueBestEffortTask(() => invokeRpaHook("before_action", beforeActionHookPayload));
+
+    if (action.type === "submit_once") {
+      try {
+        const stopped = await executeSubmission(record, index, action, workflowDeadline, timeoutMs, confirmedCheckpoint);
+        if (stopped) return stopped;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        actionRecord.lastError = message;
+        record.lastError = message;
+        if (record.pendingSubmission) {
+          record.status = "needs_input";
+          return saveNeedsInputRpaRunRecord(record, "submission_unconfirmed");
+        }
+        actionRecord.status = "failed";
+        record.status = "failed";
+        record.failureKind = "validation";
+        record.finishedAt = actionRecord.finishedAt = nowIso();
+        await cleanupRpaRunTabs(record);
+        return saveTerminalRpaRunRecord(record);
+      }
+      remainingSteps--;
+      continue;
+    }
 
     // --- Control-flow actions: handle inline without executeCompiledRpaAction ---
     const actionType = resolvedString(action.type) as RpaActionType;
@@ -8319,6 +8715,7 @@ async function runRpaWorkflow({
           record.currentAction = null;
           saveRpaRunRecord(record);
           await reportRpaActionCompleted(record, action, actionRecord, executedIndex);
+          skipCheckpointedActions = false;
           // Jump back to the for_each action (it will re-enter)
           index = frame.forEachIndex - 1; // will increment to forEachIndex
           continue;
@@ -8430,9 +8827,9 @@ async function runRpaWorkflow({
         if (action.expectedInput && typeof action.expectedInput === "object") {
           record.outputs._expectedInput = cloneJsonSafe(action.expectedInput);
         }
-        const saved = saveRpaRunRecord(record);
-        record = saved;
         await reportRpaActionCompleted(record, action, actionRecord, executedIndex);
+        const interruption = workflowInterruption(record, workflowDeadline);
+        if (interruption) return stopRpaRun(record, index, interruption, timeoutMs);
         return saveNeedsInputRpaRunRecord(record, "pause_action");
       }
 
@@ -8441,9 +8838,13 @@ async function runRpaWorkflow({
     }
 
     // --- Regular (browser) actions ---
+    const inspectedAction = action.repairHints === true
+      ? resolveTemplateValue(action, buildRpaRuntimeContext(record, index)) : null;
+    const evidence = inspectedAction ? await captureControlEvidence(record, inspectedAction, index) : undefined;
     try {
       const executed = await executeCompiledRpaAction(record, actionRecord, action, index, {
         hostId: binding.hostId,
+        deadline: workflowDeadline,
       });
       actionRecord.status = "completed";
       actionRecord.finishedAt = nowIso();
@@ -8451,29 +8852,43 @@ async function runRpaWorkflow({
       record.compiledActions[index] = { index, step: cloneJsonSafe(executed.step) };
       mergeRpaActionResult(record, action, executed.result, index);
       setRpaStepArtifact(record, summarizeRpaActionStep(action, actionRecord, executed.resolvedAction, executed.result));
+      if (evidence) actionRecord.evidence = evidence;
+      if (executed.resolvedAction.compareBy !== undefined && action.type === "download") {
+        if (!executed.result.path) throw new Error("CSV comparison requires a completed download with a local path");
+        const csv = parseCsv(new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(executed.result.path)));
+        const key = executed.resolvedAction.compareBy;
+        if (!csv.headers.includes(key)) throw new Error("Missing CSV key column: " + key);
+        record.outputs.rowChanges = compareRunRows(record, index, csv.rows, key, executed.resolvedAction.series);
+      }
       record.currentAction = null;
       saveRpaRunRecord(record);
       await reportRpaActionCompleted(record, action, actionRecord, executedIndex);
-      if (await isRpaRunCancellationRequested(record.runId)) {
-        record.status = "cancelled";
-        record.currentAction = index;
-        record.finishedAt = nowIso();
-        record.lastError = "RPA run cancelled by operator.";
-        await cleanupRpaRunTabs(record);
-        return saveTerminalRpaRunRecord(record);
-      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      const interruption = workflowInterruption(record, workflowDeadline);
+      if (interruption) {
+        actionRecord.status = "failed";
+        actionRecord.finishedAt = nowIso();
+        actionRecord.lastError = message;
+        return stopRpaRun(record, index, interruption, timeoutMs);
+      }
       const failureKind = classifyRpaFailure(action, error);
       actionRecord.status = error instanceof RpaLoginRequiredError ? "login_required" : "failed";
       actionRecord.finishedAt = nowIso();
       actionRecord.lastError = message;
       // Best-effort screenshot on failure
-      const failureScreenshot = await captureRpaFailureScreenshot(record, index, {
+      const failureScreenshot = await captureRpaStepScreenshot(record, index, {
         contextId: record.contextId,
         hostId: binding.hostId || record.hostId || null,
         profileId: binding.profileId || null,
-      });
+      }, inspectedAction ? actionTab(record, inspectedAction) : undefined);
+      if (inspectedAction) {
+        try {
+          actionRecord.repair = await suggestControlRepair(record, inspectedAction, index, failureScreenshot?.path);
+        } catch (error) {
+          actionRecord.repair = { currentScreenshot: failureScreenshot?.path, candidates: [], reason: String(error) };
+        }
+      }
       if (failureScreenshot) {
         record.artifacts = [...(record.artifacts || []), failureScreenshot];
       }
@@ -8511,6 +8926,9 @@ async function runRpaWorkflow({
     remainingSteps -= 1;
   }
 
+  const interruption = workflowInterruption(record, workflowDeadline);
+  if (interruption) return stopRpaRun(record, record.actions.length - 1, interruption, timeoutMs);
+
   // Clean up any leftover loop state from outputs
   if (record.outputs?._loopStack) delete record.outputs._loopStack;
   if (record.outputs?._loopIndex !== undefined) delete record.outputs._loopIndex;
@@ -8538,12 +8956,21 @@ async function cancelRpaRun(runId: string): Promise<RpaRunRecord> {
   if (isTerminalRpaStatus(record.status)) {
     return record;
   }
+  if (record.status === "cancel_requested") return record;
   record.cancelRequested = true;
   record.failureKind = undefined;
   if (record.status === "running") {
     record.status = "cancel_requested";
     record.lastError = "Cancellation requested by operator.";
-    return saveRpaRunRecord(record);
+    // Only the executor writes checkpoints and updates the profile lock.
+    const marker = cancellationMarker(record);
+    if (!marker) return saveRpaRunRecord(record);
+    try {
+      writeFileSync(marker, "");
+    } catch (error: any) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    return getRpaRun(runId);
   } else {
     record.status = "cancelled";
     record.finishedAt = nowIso();
@@ -8839,7 +9266,7 @@ const plugin: Plugin = async (ctx) => {
           active: schema.boolean().optional(),
         },
         async execute({ url, active }, ctx) {
-          const data = await toolRequest("open_tab", { url, active });
+          const data = await recordableRequest("open_tab", { url, active });
           return toolResultText(data, "Opened new tab");
         },
       }),
@@ -8862,7 +9289,7 @@ const plugin: Plugin = async (ctx) => {
           tabId: schema.number().optional(),
         },
         async execute({ url, tabId }, ctx) {
-          const data = await toolRequest("navigate", { url, tabId });
+          const data = await recordableRequest("navigate", { url, tabId });
           return toolResultText(data, `Navigated to ${url}`);
         },
       }),
@@ -8880,7 +9307,7 @@ const plugin: Plugin = async (ctx) => {
         async execute({ selector, locator, index, tabId, timeoutMs, pollMs }, ctx) {
           const resolvedSelector = normalizeSelectorInput(selector, locator);
           if (!resolvedSelector) throw new Error("selector or locator is required");
-          const data = await toolRequest("click", { selector: resolvedSelector, index, tabId, timeoutMs, pollMs });
+          const data = await recordableRequest("click", { selector: resolvedSelector, index, tabId, timeoutMs, pollMs });
           return toolResultText(data, `Clicked ${resolvedSelector}`);
         },
       }),
@@ -8930,7 +9357,7 @@ const plugin: Plugin = async (ctx) => {
         async execute({ selector, locator, text, clear, index, tabId, timeoutMs, pollMs }, ctx) {
           const resolvedSelector = normalizeSelectorInput(selector, locator);
           if (!resolvedSelector) throw new Error("selector or locator is required");
-          const data = await toolRequest("type", { selector: resolvedSelector, text, clear, index, tabId, timeoutMs, pollMs });
+          const data = await recordableRequest("type", { selector: resolvedSelector, text, clear, index, tabId, timeoutMs, pollMs });
           return toolResultText(data, `Typed "${text}" into ${resolvedSelector}`);
         },
       }),
@@ -8951,7 +9378,7 @@ const plugin: Plugin = async (ctx) => {
         async execute({ selector, locator, value, label, optionIndex, index, tabId, timeoutMs, pollMs }, ctx) {
           const resolvedSelector = normalizeSelectorInput(selector, locator);
           if (!resolvedSelector) throw new Error("selector or locator is required");
-          const data = await toolRequest("select", { selector: resolvedSelector, value, label, optionIndex, index, tabId, timeoutMs, pollMs });
+          const data = await recordableRequest("select", { selector: resolvedSelector, value, label, optionIndex, index, tabId, timeoutMs, pollMs });
           const summary = value ?? label ?? (optionIndex != null ? String(optionIndex) : "option");
           return toolResultText(data, `Selected ${summary} in ${resolvedSelector}`);
         },
@@ -9293,7 +9720,7 @@ const plugin: Plugin = async (ctx) => {
           ctx
         ) {
           const resolvedSelector = normalizeSelectorInput(selector, locator);
-          const data = await toolRequest("download", {
+          const data = await recordableRequest("download", {
             url,
             selector: resolvedSelector,
             filename,
@@ -9676,6 +10103,32 @@ const plugin: Plugin = async (ctx) => {
         },
       }),
 
+      rpa_recording_start: tool({
+        description: "Start an in-memory single-tab native recording in this MCP session. Begin with open_tab or navigate. Records successful navigate, click, type, select and download calls; typed values become required inputs.",
+        args: {},
+        async execute() {
+          assertRpaBackend("native");
+          if (recording) throw new Error("A recording is already active");
+          recording = { actions: [], properties: {}, busy: false };
+          return JSON.stringify({ recording: true, sessionId });
+        },
+      }),
+      rpa_recording_finish: tool({
+        description: "Preview a recording or save it as a named custom template with save=true. compareBy adds a keyed comparison to the final CSV download.",
+        args: { name: schema.string(), save: schema.boolean().optional(), compareBy: schema.string().optional(), inputNames: schema.any().optional() },
+        async execute({ name, save, compareBy, inputNames }) {
+          return JSON.stringify(finishRecording(name, save === true, compareBy, inputNames), null, 2);
+        },
+      }),
+      rpa_recording_discard: tool({
+        description: "Discard the current session's in-memory recording.",
+        args: {},
+        async execute() {
+          if (recording?.busy) throw new Error("Wait for the recorded operation to finish");
+          recording = null;
+          return JSON.stringify({ recording: false });
+        },
+      }),
       rpa_templates_list: tool({
         description: "List built-in and custom real-browser-mcp RPA workflow templates. Custom templates are loaded from ~/.real-browser-mcp/templates/*.json and can override built-in templates by name.",
         args: {},
@@ -9726,7 +10179,7 @@ const plugin: Plugin = async (ctx) => {
       }),
 
       rpa_run: tool({
-        description: "Run or resume a native real-browser-mcp RPA workflow on the real Chrome profile, auto-preparing the foreground window when possible. Actions support continueOnError to record failures without stopping the workflow. Workflows may declare inputSchema with required fields and type constraints for pre-flight validation. Control-flow actions (if/else/end_if, for_each/end_for_each, transform, pause) enable conditional logic, loops over arrays, in-workflow data manipulation, and human-in-the-loop pauses without invoking browser tools. Workflows may also use call_workflow for inline sub-workflow expansion, set_file_input for file uploads, inputs[] plus concurrency for batch fan-out, tab aliases/storeTabAs for multi-tab workflows, dryRun previews, and delayMs/scheduleAt scheduling. Terminal runs can emit structured event logs, invoke configured webhook hooks, and optionally POST notifications when config.notifications.webhookUrl is set.",
+        description: "Use submit_once for a guarded CSS click with sourceUrl and receipt {url,selector,text,openHistory?}. Resume checks evidence only. download.compareBy compares CSVs, transform.compare_rows compares arrays, and repairHints captures selector repair evidence. Run or resume a native real-browser-mcp RPA workflow on the real Chrome profile, auto-preparing the foreground window when possible. Actions support continueOnError to record failures without stopping the workflow. Workflows may declare inputSchema with required fields and type constraints for pre-flight validation. Control-flow actions (if/else/end_if, for_each/end_for_each, transform, pause) enable conditional logic, loops over arrays, in-workflow data manipulation, and human-in-the-loop pauses without invoking browser tools. Workflows may also use call_workflow for inline sub-workflow expansion, set_file_input for file uploads, inputs[] plus concurrency for batch fan-out, tab aliases/storeTabAs for multi-tab workflows, dryRun previews, and delayMs/scheduleAt scheduling. Terminal runs can emit structured event logs, invoke configured webhook hooks, and optionally POST notifications when config.notifications.webhookUrl is set.",
         args: {
           workflow: schema.any().optional(),
           input: schema.any().optional(),
@@ -9735,6 +10188,7 @@ const plugin: Plugin = async (ctx) => {
           contextId: schema.string().optional(),
           runId: schema.string().optional(),
           resume: schema.boolean().optional(),
+          confirmedCheckpoint: schema.string().optional(),
           maxSteps: schema.number().optional(),
           timeoutMs: schema.number().optional(),
           dryRun: schema.boolean().optional(),
@@ -9742,8 +10196,9 @@ const plugin: Plugin = async (ctx) => {
           scheduleAt: schema.string().optional(),
           backend: schema.string().optional(),
         },
-        async execute({ workflow, input, inputs, concurrency, contextId, runId, resume, maxSteps, timeoutMs, dryRun, delayMs, scheduleAt, backend }, ctx) {
+        async execute({ workflow, input, inputs, concurrency, contextId, runId, resume, confirmedCheckpoint, maxSteps, timeoutMs, dryRun, delayMs, scheduleAt, backend }, ctx) {
           if (inputs !== undefined) {
+            if (confirmedCheckpoint !== undefined) throw new Error("confirmedCheckpoint is only valid on a single resumed run");
             if (resume) {
               throw new Error("rpa_run does not support resume=true together with batch inputs");
             }
@@ -9753,7 +10208,7 @@ const plugin: Plugin = async (ctx) => {
             const batch = await runRpaBatchWorkflow({ workflow, inputs, contextId, runId, maxSteps, timeoutMs, backend, dryRun, delayMs, scheduleAt, concurrency });
             return JSON.stringify(batch, null, 2);
           }
-          const record = await runRpaWorkflow({ workflow, input, contextId, runId, resume, maxSteps, timeoutMs, backend, dryRun, delayMs, scheduleAt });
+          const record = await runRpaWorkflow({ workflow, input, contextId, runId, resume, confirmedCheckpoint, maxSteps, timeoutMs, backend, dryRun, delayMs, scheduleAt });
           return JSON.stringify(record, null, 2);
         },
       }),

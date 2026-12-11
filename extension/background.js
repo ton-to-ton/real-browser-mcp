@@ -2035,6 +2035,12 @@ async function executeTool(toolName, args) {
     close_tab: toolCloseTab,
     navigate: toolNavigate,
     click: toolClick,
+    click_once: async ({ tabId, selector, sourceUrl }) => {
+      if (!Number.isInteger(tabId)) throw new Error("click_once requires a tab");
+      const result = await runInPage(tabId, "click_once", { selector, sourceUrl })
+      if (!result?.ok) throw new Error(result?.error || "Submission click failed")
+      return { tabId, content: result }
+    },
     hover: toolHover,
     type: toolType,
     press_key: toolPressKey,
@@ -2112,6 +2118,16 @@ async function runInPage(tabId, command, args) {
 
 async function pageOps(command, args) {
   const options = args || {}
+  if (command === "click_once") {
+    if (location.href !== options.sourceUrl) return { ok: false, error: "Submission page URL changed" }
+    const targets = document.querySelectorAll(options.selector)
+    const target = targets[0]
+    if (targets.length !== 1 || !(target instanceof HTMLElement) || !target.getClientRects().length || target.matches(":disabled")) {
+      return { ok: false, error: "Expected one visible, enabled submission control" }
+    }
+    target.click()
+    return { ok: true }
+  }
   const MAX_DEPTH = 6
   const DEFAULT_TIMEOUT_MS = 2000
 
