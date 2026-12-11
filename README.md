@@ -303,6 +303,9 @@ After registration, your MCP client gets these tools:
 - `browser_route`
 - `browser_extract`
 - `browser_task`
+- `rpa_recording_start`
+- `rpa_recording_finish`
+- `rpa_recording_discard`
 - `rpa_templates_list`
 - `rpa_runs_list`
 - `rpa_run_get`
@@ -314,6 +317,48 @@ After registration, your MCP client gets these tools:
 - `browser_har_stop`
 - `browser_video_start`
 - `browser_video_stop`
+
+### Record and replay a weekly export
+
+In one connected native MCP session, call `rpa_recording_start`, open the list with `browser_open_tab` or `browser_navigate`, enter a period with `browser_type`, and download with `browser_download`. The recorder covers one tab and captures successful open, navigate, click, type, select and download tool calls. Manual clicks and calls made by another client are outside the recording. A recording stays in memory until saved, discarded, or the MCP process exits.
+
+Preview the draft with `rpa_recording_finish({"name":"weekly_orders"})`. Typed text, selection values and URLs containing credentials, queries or fragments become required inputs. Review the remaining URLs and selectors. For a draft whose second step types a period, save with the following tool arguments.
+
+```json
+{"name":"weekly_orders","save":true,"inputNames":{"text2":"period"},"compareBy":"order_id"}
+```
+
+The saved template appears in `rpa_templates_list`. Run it with `rpa_run({"workflow":"weekly_orders","input":{"period":"2026-W49"}})`. Use a new run ID for each export (omitting it generates one). The final download must be a completed UTF-8 CSV accessible from the MCP host. The first successful run establishes a baseline. Subsequent runs return added, changed and removed records in `outputs.rowChanges`, together with counts and the baseline run ID. Empty or duplicate keys fail the comparison. A saved snapshot preserves the baseline even when Chrome reuses the download filename.
+
+For already-extracted arrays, use a transform such as `{"type":"transform","op":"compare_rows","source":"{{run.outputs.orders}}","field":"order_id","outputKey":"changes"}`. Baselines use the most recent completed run with the same workflow name, profile, step index, action ID and key column. Give each workflow a descriptive name. An optional `series` on either the download or transform separates accounts, filters or loop items within that workflow.
+
+### Diagnose a changed control
+
+Recorded selector steps have `repairHints: true`. An inline workflow can opt in on a browser action with a CSS selector. Each successful inspected step keeps its visible control name, role, nearby heading, origin and a screenshot taken before the action. If a later step fails, inspect `rpa_run_get` ? `actions[index].repair` for the previous and current screenshot paths and up to five suggested CSS selectors. Each suggestion lists the matching attributes. Review the screenshots before editing the template. Evidence collection is best effort and covers the top-level document. Screenshots and row snapshots may contain page data and are stored under the runtime state directory.
+
+### Resume a submission with uncertain results
+
+Use `submit_once` for a form button whose result can be checked against a transaction-specific receipt. Specify exact page URLs and CSS selectors. This example checks an order number on a separate history page.
+
+```json
+{
+  "type": "submit_once",
+  "selector": "#register",
+  "sourceUrl": "https://portal.example/orders/new",
+  "receipt": {
+    "url": "https://portal.example/orders/history",
+    "selector": "[data-order-number]",
+    "text": "{{input.orderNumber}}",
+    "openHistory": true
+  }
+}
+```
+
+The action targets an explicit tab or the workflow's active tab. A matching visible receipt skips submission. Otherwise the engine persists a checkpoint before issuing one DOM click on a unique visible, enabled control at the source URL. With `openHistory`, each check opens and closes a temporary history tab. Omit it to inspect the submission tab. Use a receipt specific to this operation, such as an order number, since generic success text can match an earlier transaction.
+
+An uncertain result puts the run in `needs_input`. Call `rpa_run` with the **same** `runId` and `resume:true` to check again. If an operator verified the transaction independently, that same call can include `confirmedCheckpoint` set to the current `pendingSubmission.id`. Both paths continue without repeating the recorded click. Starting a new run creates a separate operation. A site that requires a trusted physical input event may decline a DOM click.
+
+Run `npm test` for the offline tests. For the Chrome extension integration test, set `RPA_TEST_CHROME` to a Chrome for Testing or Chromium executable with unpacked extension support and run `npm run test:rpa:chrome`. It uses a temporary profile and a local fixture site.
 
 `browser_status` now includes backend selection metadata for the active backend, including `backendPreference`, `backendSource`, `selectionReason`, `backendRuntime`, permission state, route/mock support, and whether isolated contexts and artifact capture are available.
 

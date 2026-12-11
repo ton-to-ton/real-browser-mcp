@@ -19,7 +19,8 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node test/security.test.mjs",
+    "test": "node test/security.test.mjs && node --test test/rpa-concurrency.test.mjs test/rpa-workflows.test.mjs",
+    "test:rpa:chrome": "node test/rpa-chrome.mjs",
     "build": "node scripts/build-plugin.mjs",
     "build:cws": "node build-cws-package.mjs",
     "check:extension": "node --check extension/background.js",

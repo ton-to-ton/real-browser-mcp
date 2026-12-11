@@ -590,10 +590,10 @@ function handleClientMessage(socket, client, msg) {
           const tabId = msg.tabId;
           const force = !!msg.force;
           if (typeof tabId !== "number") throw new Error("tabId is required");
-          const existing = claims.get(tabId);
           const tabsResult = await callExtension("get_tabs", {}, sessionId, preferredHostId);
           const availableTabs = parseTabListResult(tabsResult);
           const tabExists = availableTabs.some((entry) => Number(entry?.id) === tabId);
+          const existing = claims.get(tabId);
           if (!tabExists) {
             if (existing?.sessionId === sessionId) {
               releaseClaim(tabId);
